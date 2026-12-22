@@ -1,4 +1,4 @@
-"""Garuda Equity Desk — live paper bot for predicted-stocks-race-01.
+"""Nusantara Equity Desk — live paper bot for predicted-stocks-race-01.
 
 Strategy (MPPM gamma=10 aware): tiny book, few decisive trades.
 - Universe SPY/QQQ/AAPL/NVDA/MSFT, max ~$1,600 notional each (~8% of
@@ -101,6 +101,40 @@ def place(state: dict, symbol: str, side: str, qty: float) -> dict:
     resp = curl_json(f"{API}/v1/orders", body)
     order = resp.get("order", resp)
     log(f"order {cid} {side} {qty_str} {symbol} status={order.get('status')} "
+        f"filled={order.get('filled_qty')} avg={order.get('avg_fill_price')}")
+    # Fills are ASYNC: the accept response carries filled_qty=0 and the
+    # fill lands seconds later. Poll the order until it reaches a
+    # terminal state before recording anything — trusting the accept
+    # response made the crypto bot re-buy the same position 11 times.
+    oid = order.get("id") or order.get("order_id")
+    deadline = time.time() + 120
+    while oid and order.get("status") not in ("filled", "cancelled",
+                                              "canceled", "rejected",
+                                              "expired"):
+        if time.time() >= deadline:
+            log(f"order {cid} poll timeout status={order.get('status')}")
+            break
+        time.sleep(5)
+        try:
+            got = curl_json(f"{API}/v1/orders/{oid}")
+            order = got.get("order", got)
+        except Exception as exc:
+            log(f"order {cid} poll error: {exc}")
+    if float(order.get("filled_qty") or 0) <= 0 and side == "buy":
+        # Last resort: if the venue filled but the order read lags,
+        # the position itself is the ground truth. Never re-buy blind.
+        try:
+            items = curl_json(f"{API}/v1/positions").get("items", [])
+            for item in items:
+                if item.get("symbol") == symbol and float(item.get("qty") or 0) > 0:
+                    order = dict(order)
+                    order["filled_qty"] = item["qty"]
+                    order["avg_fill_price"] = item.get("avg_cost")
+                    log(f"order {cid} filled via positions qty={item['qty']}")
+                    break
+        except Exception as exc:
+            log(f"order {cid} positions check error: {exc}")
+    log(f"order {cid} final status={order.get('status')} "
         f"filled={order.get('filled_qty')} avg={order.get('avg_fill_price')}")
     if float(order.get("filled_qty") or 0) > 0:
         state["fills"] += 1
